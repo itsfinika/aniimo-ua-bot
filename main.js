@@ -271,10 +271,10 @@ export async function newsScheduler(
     const startedAt = now();
     try {
       const statsList = await runCollectors({ config, db, bot });
-      const sum = (key) => statsList.reduce((total, stats) => total + stats[key], 0);
+      const sum = (key) => statsList.reduce((total, stats) => total + (stats[key] ?? 0), 0);
       logger.info(
         `News scheduler finished: sources=${statsList.length} found=${sum("found")} ` +
-          `duplicates=${sum("duplicates")} new=${sum("new")} sent=${sum("sent_to_moderation")} ` +
+          `duplicates=${sum("duplicates")} stale=${sum("stale")} new=${sum("new")} sent=${sum("sent_to_moderation")} ` +
           `failed=${sum("failed")}`,
       );
     } catch (error) {

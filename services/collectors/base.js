@@ -43,6 +43,7 @@ export function collectionStats({ collector_id, source_type, source_title }) {
     source_title,
     found: 0,
     duplicates: 0,
+    stale: 0,
     new: 0,
     drafts_created: 0,
     sent_to_moderation: 0,

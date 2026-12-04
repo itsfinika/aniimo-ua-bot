@@ -27,6 +27,18 @@ import { SubmissionThrottle } from "./throttle.js";
 
 const logger = getLogger("services.collectors.runner");
 
+/**
+ * A scheduled run drafts nothing older than this.
+ *
+ * The article-date gate alone is not enough: it compares against the newest
+ * date the source ever recorded, and a source that was only seeded has none
+ * (seeded rows carry no date). On 4 Dec 2026 AniimoTools rebuilt its RSS into
+ * 185 items of patch notes and guides under new links, and every one of them,
+ * back to early October, went to moderation, one draft every few seconds.
+ * Anything older than this is marked seen without a Gemini call.
+ */
+export const MAX_SCHEDULED_ARTICLE_AGE_DAYS = 3;
+
 export class BaseNewsCollector {
   /**
    * Shared `runOnce` orchestration for every news collector.
@@ -62,6 +74,8 @@ export class BaseNewsCollector {
     // No-op by default so a single manual run is never delayed. `runAllCollectors`
     // swaps in one shared, configured throttle so a multi-item tick is spaced out.
     this.throttle = new SubmissionThrottle(0);
+    // Read by the age cutoff; replaced in tests.
+    this.now = () => Date.now();
     // Copied onto the instance (rather than read through the class) so a single
     // collector can opt out at runtime, exactly as the Python attribute allowed.
     this.participatesInCrossSourceDedup = this.constructor.participates_in_cross_source_dedup;
@@ -137,13 +151,21 @@ export class BaseNewsCollector {
       return stats;
     }
 
+    const staleBefore = this.now() - MAX_SCHEDULED_ARTICLE_AGE_DAYS * 24 * 60 * 60 * 1000;
     for (const entry of entries) {
-      const candidate = await this.parseCandidateIfNeeded(entry, stats, latestSeenArticleDate, generator);
+      const candidate = await this.parseCandidateIfNeeded(entry, stats, latestSeenArticleDate, generator, staleBefore);
       if (candidate === null) {
         continue;
       }
 
       await this.createModerationSubmissions(candidate, generator, stats);
+    }
+
+    if (stats.stale) {
+      logger.info(
+        `${this.definition.collector_id}: marked ${stats.stale} item(s) older than ` +
+          `${MAX_SCHEDULED_ARTICLE_AGE_DAYS} days as seen without drafting`,
+      );
     }
 
     return stats;
@@ -271,7 +293,7 @@ export class BaseNewsCollector {
     return null;
   }
 
-  async parseCandidateIfNeeded(entry, stats, latestSeenArticleDate, generator) {
+  async parseCandidateIfNeeded(entry, stats, latestSeenArticleDate, generator, staleBefore = null) {
     const sourceType = this.definition.source_type;
     if (await this.db.isSourceSeen(sourceType, entry.dedup_key)) {
       stats.duplicates += 1;
@@ -282,6 +304,19 @@ export class BaseNewsCollector {
 
     if (candidate.source_id !== entry.dedup_key && (await this.db.isSourceSeen(sourceType, candidate.source_id))) {
       stats.duplicates += 1;
+      return null;
+    }
+
+    if (staleBefore !== null && isArticleOlderThan(candidate.article_date, staleBefore)) {
+      stats.stale += 1;
+      await this.db.markSourceSeen({
+        source_type: sourceType,
+        source_id: candidate.source_id,
+        source_url: candidate.source_url,
+        title: candidate.title,
+        article_date: candidate.article_date,
+        outcome: "stale",
+      });
       return null;
     }
 
@@ -554,6 +589,15 @@ export function albumImagesOf(candidate) {
     return [];
   }
   return [candidate.media_url, ...(candidate.additional_media_urls ?? [])];
+}
+
+/** True when the date parses and falls before `cutoffMillis`. An unknown date is never stale. */
+export function isArticleOlderThan(articleDate, cutoffMillis) {
+  if (!articleDate) {
+    return false;
+  }
+  const millis = parseSortableArticleDate(String(articleDate));
+  return millis !== null && millis < cutoffMillis;
 }
 
 export function isNewerOrSameArticleDate(articleDate, latestSeenArticleDate) {
